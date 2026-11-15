@@ -879,7 +879,7 @@ inline void run_attention_flash_v5(const __half* dQ, const __half* dK, const __h
                                    float* dO, int BH, int N, int D, int BC = 0,
                                    cudaStream_t stream = 0)
 {
-    if (BC == 0) BC = (D == 64) ? 64 : 32;   // D=128, BC=64 needs 231 regs -> 2 blocks/SM
+    if (BC == 0) BC = (D == 64) ? 64 : 32;   // D=128, BC=64: two stages = 64 KB shmem -> 1 block/SM
     if      (D == 64)  launch_v5_bc<64>(dQ, dK, dV, dO, BH, N, BC, stream);
     else if (D == 128) launch_v5_bc<128>(dQ, dK, dV, dO, BH, N, BC, stream);
     else std::fprintf(stderr, "run_attention_flash_v5: D=%d not in {64, 128}\n", D);

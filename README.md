@@ -875,6 +875,24 @@ Against B2b that's 1.32x at D=64 and 1.79x at D=128.
   shmem and the double-buffered loop costs 40 registers, so the SM fits 3 blocks
   instead of 4. With the tensor pipe as the limiter, fewer warps is fine.
 
+BC re-swept after B3b, since the register counts moved. SM cycles, H=16, same ncu
+settings (wall-clock at N=4096 drifted up to 2x between launches, cycles didn't):
+
+| shape | BC=16 | BC=32 | BC=64 |
+|---|--:|--:|--:|
+| N=2048, D=64 | 651 K | 655 K | **627 K** |
+| N=4096, D=64 | 2.35 M | 2.35 M | **2.29 M** |
+| N=2048, D=128 | 1.26 M | **1.22 M** | 1.50 M |
+| N=4096, D=128 | 4.62 M | **4.58 M** | 5.48 M |
+
+The defaults stay at 64 / 32, but D=128, BC=64 now loses for a different reason.
+It compiles to 168 registers instead of 231, so registers would allow 3 blocks.
+Shared memory is the limit: two stages of a 64-key K/V tile at D=128 are 64 KB,
+one block per SM, 8.3% achieved warps, tensor pipe 71%. That's the one config
+where the second stage costs more than it hides. Everywhere else BC moves cycles
+by 4% or less: BC=16/32 at D=64 drop to 95 registers and fit 5 blocks, but pay
+for it in barrier stalls (1.2-1.4 vs 0.7) and don't beat BC=64.
+
 v5 is now Tensor Core bound at these shapes. Hopper and Blackwell can replace
 `cp.async` with TMA, which copies a whole 2D tile from global to shared memory in
 one instruction and frees the threads that issue the copies, but with long
