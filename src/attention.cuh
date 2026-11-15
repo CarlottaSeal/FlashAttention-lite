@@ -679,6 +679,18 @@ __device__ __forceinline__ uint32_t pack_half2(float x, float y)
     return *reinterpret_cast<uint32_t*>(&h);
 }
 
+// 16 B global -> shared copy that bypasses registers (and L1). src-size 0 writes zeros.
+__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool in)
+{
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                 :: "r"(smem_u32(dst)), "l"(src), "r"(in ? 16 : 0) : "memory");
+}
+
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+
+template <int n>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(n) : "memory"); }
+
 // Row r of a [rows, D] half tile is D/8 chunks of 16 B; chunk c is stored at c ^ (r % 8).
 template <int D>
 __device__ __forceinline__ int swz(int r, int d)
@@ -703,10 +715,11 @@ flash_attn_v5_kernel(const __half* __restrict__ Q,
     size_t off = (size_t)blockIdx.y * N * D;
     Q += off; K += off; V += off; O += off;
 
+    // Two K/V stages, each [K tile | V tile]. Q only passes through shared memory
+    // once on its way to registers, so it borrows stage 1 before the loop needs it.
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    __half* sQ = reinterpret_cast<__half*>(smem_raw);
-    __half* sK = sQ + BR * D;
-    __half* sV = sK + BC * D;
+    __half* sKV = reinterpret_cast<__half*>(smem_raw);
+    __half* sQ  = sKV + 2 * BC * D;
 
     int tid  = threadIdx.x;
     int lane = tid & 31;
@@ -715,10 +728,28 @@ flash_attn_v5_kernel(const __half* __restrict__ Q,
     int t    = lane & 3;          // accumulator column pair
     int i0   = blockIdx.x * BR;
 
-    for (int k = tid; k < BR * D; k += T) {
-        int r = k / D, d = k % D;
-        sQ[swz<D>(r, d)] = (i0 + r < N) ? Q[(i0 + r) * D + d] : __float2half(0.0f);
+    // Swizzle moves whole 16 B chunks, so each cp.async lands contiguously.
+    auto load_kv = [&](int j0, int st) {
+        __half* sK = sKV + st * 2 * BC * D;
+        __half* sV = sK + BC * D;
+        for (int c = tid; c < BC * D / 8; c += T) {
+            int b = c / (D / 8), d = c % (D / 8) * 8;
+            bool in = j0 + b < N;
+            int src = (in ? j0 + b : 0) * D + d;
+            cp_async16(sK + swz<D>(b, d), K + src, in);
+            cp_async16(sV + swz<D>(b, d), V + src, in);
+        }
+        cp_async_commit();
+    };
+
+    for (int c = tid; c < BR * D / 8; c += T) {
+        int r = c / (D / 8), d = c % (D / 8) * 8;
+        bool in = i0 + r < N;
+        cp_async16(sQ + swz<D>(r, d), Q + (in ? i0 + r : 0) * D + d, in);
     }
+    cp_async_commit();
+    load_kv(0, 0);
+    cp_async_wait<1>();   // Q is in; tile 0 may still be in flight
     __syncthreads();
 
     uint32_t qf[KD][4];
@@ -730,16 +761,17 @@ flash_attn_v5_kernel(const __half* __restrict__ Q,
     float m[2] = { -CUDART_INF_F, -CUDART_INF_F };
     float l[2] = { 0.0f, 0.0f };   // per-thread partial row sums, reduced at the end
 
-    for (int j0 = 0; j0 < N; j0 += BC)
+    for (int j0 = 0, st = 0; j0 < N; j0 += BC, st ^= 1)
     {
-        __syncthreads();   // everyone is done reading the previous K/V tile
-        for (int k = tid; k < BC * D; k += T) {
-            int b = k / D, d = k % D;
-            bool in = j0 + b < N;
-            sK[swz<D>(b, d)] = in ? K[(j0 + b) * D + d] : __float2half(0.0f);
-            sV[swz<D>(b, d)] = in ? V[(j0 + b) * D + d] : __float2half(0.0f);
-        }
+        // Everyone is done with the other stage (last tile, or sQ on the first pass):
+        // start fetching the next tile into it, then wait only for this one.
         __syncthreads();
+        if (j0 + BC < N) load_kv(j0 + BC, st ^ 1);
+        else             cp_async_commit();   // empty group keeps the wait count uniform
+        cp_async_wait<1>();
+        __syncthreads();
+        const __half* sK = sKV + st * 2 * BC * D;
+        const __half* sV = sK + BC * D;
 
         // S = Q K^T. One ldmatrix.x4 gives the B fragments of two 8-key n-tiles.
         float s[NS][4] = {};
@@ -825,7 +857,8 @@ inline void launch_v5(const __half* dQ, const __half* dK, const __half* dV, floa
                       int BH, int N, cudaStream_t stream)
 {
     constexpr int BR = 64;
-    constexpr size_t smem = (size_t)(BR + 2 * BC) * D * sizeof(__half);
+    constexpr int halves = 2 * BC * D + (BR > 2 * BC ? BR : 2 * BC) * D;   // stage 0 + (stage 1 | Q)
+    constexpr size_t smem = (size_t)halves * sizeof(__half);
     cudaFuncSetAttribute(flash_attn_v5_kernel<D, BC>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     dim3 grid((N + BR - 1) / BR, BH);

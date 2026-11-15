@@ -227,9 +227,9 @@ Nsight Compute metrics at `N=2048, D=64`:
 Watch out reading v3/v4: the low SM throughput is misleading. Tensor Core math
 doesn't land in the regular SM throughput counter, so the kernels look idle in
 the standard SoL view even though they finish faster. v4 is still
-shmem-occupancy-limited (block limit from shmem = 2/SM); the next occupancy win
-is cutting per-block shmem via `cp.async` pipelining (overlap tile N+1's load
-with tile N's compute instead of double-buffering both).
+shmem-occupancy-limited (block limit from shmem = 2/SM). `cp.async` pipelining
+won't help that: overlapping tile N+1's load with tile N's compute needs a
+second K/V buffer, so it costs shmem rather than saving it.
 
 ## Remaining gap to PyTorch FP16
 
@@ -237,8 +237,8 @@ At N=4096, D=64 v4 is 1.55 ms vs PyTorch's 0.28 ms on Ada, ~5.5x. Known wins
 from the FA-2 paper and code:
 
 - **`cp.async` K/V load.** Production kernels overlap the next tile's async copy
-  with the current tile's compute. Also frees one shmem buffer, which is the
-  current occupancy limiter. Not wired up.
+  with the current tile's compute. That takes a second K/V buffer, so it trades
+  shmem for latency hiding. Not wired up in v4; v5 does it (see below).
 - **Swizzled shmem layout.** 16-byte-aligned FP16 `wmma` fragments want specific
   strides to avoid bank conflicts; plain row-major leaves L1 throughput on the
   floor.
@@ -783,6 +783,57 @@ N=4096, D=128 row (1.9-2.1 GHz) is in cycles:
   still one half per thread per instruction, issued and then waited on before any
   compute starts.
 
+### cp.async, then two stages
+
+Two steps, each measured against the mma.sync step above (B2b):
+
+- **B3a: 16 B `cp.async`, one stage.** Each thread copies 8 halves per instruction
+  straight into shmem (`cp.async.cg`, `LDGSTS.E.BYPASS.128`) instead of
+  `LDG.E.U16` into a register and `STS` out of it. The swizzle moves whole 16 B
+  chunks, so every copy still lands contiguously. Out-of-range rows use
+  `src-size 0`, which zero-fills. The loop still waits for the tile before
+  computing on it, so there's no overlap yet.
+- **B3b: two K/V stages.** At the top of iteration `j` the block starts fetching
+  tile `j+1` into the other stage, then waits only for tile `j`
+  (`cp.async.wait_group 1`). After the last tile an empty group is committed so
+  the wait count stays the same every iteration. Q goes through shmem once on
+  its way to registers, so it borrows stage 1 before the loop first writes there:
+  shmem is `2*BC*D + max(BR, 2*BC)*D` halves. That's 32 KB at both defaults, up
+  from 24 KB at D=64 and unchanged at D=128.
+
+ncu, `N=2048, H=16`, `--clock-control base`, min of 3 launches (spread under 1%):
+
+| | B2b D=64 | B3a D=64 | B3b D=64 | B2b D=128 | B3a D=128 | B3b D=128 |
+|---|--:|--:|--:|--:|--:|--:|
+| Kernel time | 0.360 ms | 0.284 ms | **0.273 ms** | 0.956 ms | 0.539 ms | **0.534 ms** |
+| SM cycles | 821 K | 649 K | 625 K | 2.19 M | 1.24 M | 1.22 M |
+| Instructions | 113 M | 56.7 M | 54.9 M | 202 M | 83.8 M | 79.3 M |
+| Registers / thread | 128 | 127 | 167 | 165 | 167 | 168 |
+| Blocks / SM (shmem, regs) | 4 | 4 | 3 | 3 | 3 | 3 |
+| Achieved warps | 30.1% | 28.6% | 22.7% | 22.0% | 22.6% | 22.5% |
+| Stall/issue: long scoreboard | 2.20 | 0.85 | **0.15** | 3.14 | 1.07 | **0.19** |
+| Stall/issue: math pipe throttle | 1.43 | 5.15 | 4.22 | 1.25 | 5.22 | 5.86 |
+| Tensor pipe active | 65.7% | 85.8% | **90.9%** | 46.9% | 87.6% | **89.5%** |
+
+Against B2b that's 1.32x at D=64 and 1.79x at D=128.
+
+- **The win is B3a, and it's mostly instruction count.** One 16 B copy replaces
+  eight 2 B loads plus eight stores, so instructions halve at D=64 and drop 59% at
+  D=128. D=128 gains more because it moves twice the K/V bytes per tile through
+  the same 4 warps.
+- **B3b works and barely matters.** Long scoreboard falls another 5-6x, to almost
+  nothing, so the load latency is hidden. Time moves 4% at D=64 and 1% at D=128,
+  because after B3a the tensor pipe is already 86-88% busy and math-pipe throttle
+  is the top stall. There's little latency left to hide behind.
+- **Occupancy fell and it didn't hurt.** At D=64 the second stage costs 8 KB of
+  shmem and the double-buffered loop costs 40 registers, so the SM fits 3 blocks
+  instead of 4. With the tensor pipe as the limiter, fewer warps is fine.
+
+v5 is now Tensor Core bound at these shapes. Hopper and Blackwell can replace
+`cp.async` with TMA, which copies a whole 2D tile from global to shared memory in
+one instruction and frees the threads that issue the copies, but with long
+scoreboard at 0.15-0.19 that would shave issue slots, not load latency.
+
 ## Requirements
 
 - An NVIDIA GPU. The `wmma` kernels need Tensor Cores (SM 7.0+); developed on Ada
@@ -813,7 +864,8 @@ python scripts\torch_bench.py
 ```
 src/
   attention.cuh   naive + flash v1 + v2 (Q-tile) + v3 (wmma BR=16) + v4 (wmma BR=64)
-                  + v5 ([B, H, N, D], mma.sync + ldmatrix, S/P/O in registers, swizzled shmem)
+                  + v5 ([B, H, N, D], mma.sync + ldmatrix, S/P/O in registers, swizzled shmem,
+                        cp.async double-buffered K/V)
   main.cu         harness: CPU ref, correctness diff, timing, FP32->FP16 conv kernel
 scripts/
   torch_bench.py  PyTorch SDPA reference (FP32 + FP16)
