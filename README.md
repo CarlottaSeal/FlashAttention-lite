@@ -221,7 +221,7 @@ Nsight Compute metrics at `N=2048, D=64`:
 | Compute (SM) Throughput | 36.6% | 43.8% | 11.3% |  7.5% |
 | L1 / TEX Throughput     | 37.4% | **82.8%** | 46.5% | 63.9% |
 | Registers / thread | 40 | 60 | 60 | 57 |
-| Shared memory / block | ~20 KB | ~18 KB | ~14 KB | **35 KB dyn** |
+| Shared memory / block | 33.9 KB | ~18 KB | ~14 KB | **35 KB dyn** |
 | Kernel time | 4.70 ms | 1.04 ms | 0.89 ms | **0.56 ms** |
 
 Watch out reading v3/v4: the low SM throughput is misleading. Tensor Core math
@@ -230,6 +230,52 @@ the standard SoL view even though they finish faster. v4 is still
 shmem-occupancy-limited (block limit from shmem = 2/SM). `cp.async` pipelining
 won't help that: overlapping tile N+1's load with tile N's compute needs a
 second K/V buffer, so it costs shmem rather than saving it.
+
+### Where v1's cycles actually go
+
+The `.ncu-rep` files above were captured with a limited section set, which can't
+say *which* stall dominates. A separate `--set full` run on the v1 kernel fills
+that in. Read the table as: for every instruction issued, a warp waits 11.51
+cycles, spent on —
+
+| Stall reason | Cycles | Share | Meaning |
+|---|--:|--:|---|
+| `long_scoreboard` | 4.51 | 39.2% | waiting on global / L1TEX data |
+| `wait` | 2.68 | 23.3% | fixed-latency dependency chains |
+| `short_scoreboard` | 1.91 | 16.6% | waiting on shared memory |
+| `selected` | 1.00 | 8.7% | actually issuing |
+| `barrier` | 0.70 | 6.1% | `__syncthreads` |
+| `branch_resolving` | 0.39 | 3.4% | |
+
+Two things this settles that reading the code cannot.
+
+**`__syncthreads` is not the problem.** v1's inner loop hits eight barriers per
+K/V tile and reads as sync-heavy, but they account for 6.1% of the wait. Global
+memory latency is 39.2%.
+
+**The idle threads cost almost nothing.** `BC=32` against a 128-thread block
+leaves 96 threads with no row to reduce (`attention.cuh:153`, `:175`); they still
+walk the whole shuffle tree, folding `-FLT_MAX` into a max that was already
+correct. That is wasteful, but it is not what costs time: `No Eligible = 82.62%`
+and `Issued Warp Per Scheduler = 0.17` out of a possible 1.0, so the issue pipe
+sits empty 83% of the time and the extra instructions disappear into latency that
+was already exposed. The idle warps are a *symptom* of `BR=1`, not an independent
+cost — which is why v2 fixes them by giving each warp a real Q row rather than by
+shrinking the block.
+
+Traffic matches the arithmetic exactly. v1 re-reads all of K and V for every
+output row, so at `N=2048, D=64` the prediction is `2 * 2048 * 2048 * 64 * 4 B`
+for K/V plus `2048 * 64 * 4 B` for Q, or 2,148,007,936 bytes. Measured
+`l1tex__t_sectors_pipe_lsu_mem_global_op_ld` is 67,125,248 sectors * 32 B — the
+same number to the byte. None of it reaches HBM though: L2 hit rate is 100% and
+DRAM throughput 0.05%, because K+V is 1 MB and stays resident in L2 for the whole
+kernel. v1 is latency-bound, not bandwidth-bound, and the fix is occupancy.
+
+> Captured on RTX 5070 Ti (Blackwell SM 12.0, 70 SMs, 40 passes) while the table
+> above is RTX 4080 Laptop (Ada SM 8.9, 58 SMs), so absolute times don't compare
+> across the two. Three launch figures do match exactly on both cards, because
+> they follow from compile-time constants: `Static Shared Memory Per Block =
+> 33.95 KB`, `Block Limit Shared Mem = 2`, `Theoretical Occupancy = 16.67%`.
 
 ## Remaining gap to PyTorch FP16
 
