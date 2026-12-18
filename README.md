@@ -1,7 +1,21 @@
 # FlashAttention-lite
 
-CUDA FlashAttention forward pass. Four kernels, each one fixing the bottleneck
-the profiler found in the last:
+FlashAttention forward in raw CUDA, five kernels, each one fixing the bottleneck
+the profiler found in the last, plus a Triton port with causal masking and a
+backward pass.
+
+| `B=1, H=16`, FP16, RTX 5070 Ti, ms | N=2048 D=64 | N=4096 D=64 | N=2048 D=128 | N=4096 D=128 |
+|---|--:|--:|--:|--:|
+| CUDA v4, one launch per head | 7.42 | 14.5 | 12.8 | 31.1 |
+| **CUDA v5**, one launch | **0.22** | **0.80** | **0.43** | **1.57** |
+| Triton, autotuned | 0.23 | 0.81 | 0.44 | 1.69 |
+| PyTorch SDPA (mem-efficient backend) | 0.42 | 1.55 | 0.99 | 3.71 |
+
+v5 ends up level with autotuned Triton and is Tensor Core bound (tensor pipe ~90%
+busy). SDPA on this Windows torch build has no flash backend compiled in, so the
+last row is the CUTLASS mem-efficient kernel, not FlashAttention-2.
+
+The CUDA kernels:
 
 - **v1 (didactic):** FP32, 1 output row per block, 4 warps (128 threads). Basic online
   softmax. Correctness reference, slower than naive.
@@ -14,16 +28,22 @@ the profiler found in the last:
   cooperate on the K/V load and each owns a 16-row Q slice, so the K/V tile is
   loaded once and reused 4x. Needs dynamic shared memory (opt-in via
   `cudaFuncSetAttribute`): at D=128, BR=64 wants 63 KB, above ptxas's 48 KB
-  static ceiling. **4.11x over naive, 1.59x over v3** at N=4096, D=64.
+  static ceiling. 4.11x over naive, 1.59x over v3 at N=4096, D=64.
+- **v5 (FA-2 structure):** `[B, H, N, D]` in one launch, hand-written
+  `mma.sync` + `ldmatrix`, S/P/O kept in registers, XOR-swizzled shared memory,
+  16 B `cp.async` K/V loads double-buffered. Built from v4 one measured step at a
+  time (see CUDA v5 below).
 
 The baseline these beat is `naive`: the textbook three passes, a score kernel that
 writes the full N×N score matrix to HBM, then a softmax kernel, then an output
 kernel. That N×N round-trip to global memory is exactly what the FlashAttention
 variants avoid.
 
-PyTorch's `scaled_dot_product_attention` (FA-2 + Tensor Cores under the hood)
-is the ceiling I benchmark against. A Triton port (`triton/flash_triton.py`)
-re-expresses the same forward; see the Triton port section below.
+PyTorch's `scaled_dot_product_attention` is the outside reference. SDPA is a
+dispatcher, not one kernel: on this build it launches
+`fmha_cutlassF_f16_aligned_64x64_rf_sm80`, an sm_80 kernel running on an sm_120
+card (`triton/check_backend.py`). Beating it doesn't mean beating FlashAttention-2;
+that comparison needs Linux and flash-attn.
 
 ## Where this fits in a Transformer
 
@@ -33,9 +53,10 @@ This kernel implements that operator's forward pass, `softmax(Q*K^T / sqrt(d)) *
 the part that dominates memory traffic at long sequence length. That is the whole
 reason FlashAttention exists.
 
-> Scope, stated honestly: the CUDA side is the attention forward, single-head and
-> non-causal. The Triton port is multi-head, optionally causal, with a backward
-> pass. Add the feed-forward network and the norms, and it becomes a full GPT block.
+> Scope, stated honestly: the CUDA side is the attention forward, non-causal,
+> single-head through v4 and multi-head in v5. The Triton port is multi-head,
+> optionally causal, with a backward pass. Add the feed-forward network and the
+> norms, and it becomes a full GPT block.
 
 ## Online softmax
 
@@ -159,9 +180,10 @@ per-call average of 10 runs after 3 warmups. PyTorch is `torch 2.11.0+cu128`.
 
 At N=4096, D=64: v2 is 1.70x over naive, v3 2.44x, v4 4.24x over naive and
 1.73x over v3. At D=128 v4 reaches 5.26x over naive. v4 is still ~5.3x behind
-PyTorch FP16 SDPA (0.967 vs 0.181 ms), same gap shape as on Ada; the remaining
-wins are `cp.async` load/compute overlap, swizzled shmem, and split-K.
-Correctness holds on Blackwell (FP32 ~2e-8, FP16 wmma ~2e-6).
+PyTorch FP16 SDPA (0.967 vs 0.181 ms), same gap shape as on Ada. These tables
+cover v1-v4 on a single head; v5's multi-head numbers are in the table at the top
+and the CUDA v5 section. Correctness holds on Blackwell (FP32 ~2e-8, FP16 wmma
+~2e-6).
 
 ## Benchmark (RTX 4080 Laptop, Ada SM 8.9)
 
@@ -277,23 +299,13 @@ kernel. v1 is latency-bound, not bandwidth-bound, and the fix is occupancy.
 > they follow from compile-time constants: `Static Shared Memory Per Block =
 > 33.95 KB`, `Block Limit Shared Mem = 2`, `Theoretical Occupancy = 16.67%`.
 
-## Remaining gap to PyTorch FP16
+## The gap after v4
 
-At N=4096, D=64 v4 is 1.55 ms vs PyTorch's 0.28 ms on Ada, ~5.5x. Known wins
-from the FA-2 paper and code:
-
-- **`cp.async` K/V load.** Production kernels overlap the next tile's async copy
-  with the current tile's compute. That takes a second K/V buffer, so it trades
-  shmem for latency hiding. Not wired up in v4; v5 does it (see below).
-- **Swizzled shmem layout.** 16-byte-aligned FP16 `wmma` fragments want specific
-  strides to avoid bank conflicts; plain row-major leaves L1 throughput on the
-  floor.
-- **Split-K / 8 warps per block.** At very large N, splitting the Q tile across
-  more warps and reducing after unlocks more parallelism.
-
-Each is a known 1.5-2x win. All three are memory-access and scheduling
-optimizations: the online-softmax math and the tiling already match what production
-FlashAttention does, so the remaining gap is implementation, not the algorithm.
+At N=4096, D=64 v4 was 1.55 ms vs PyTorch's 0.28 ms on Ada, ~5.5x. The online
+softmax and the tiling already matched production FlashAttention, so the gap was
+implementation, not algorithm: one head per launch, bank-conflicted shared memory,
+S/P/O round-tripping through shmem, 2-byte global loads with no overlap. The
+Triton comparison below measures each of those, and v5 fixes them in that order.
 
 ## Triton port
 
@@ -898,10 +910,29 @@ v5 is now Tensor Core bound at these shapes. Hopper and Blackwell can replace
 one instruction and frees the threads that issue the copies, but with long
 scoreboard at 0.15-0.19 that would shave issue slots, not load latency.
 
+### Where v5 lands
+
+Wall-clock, `B=1, H=16`, FP16, CUDA events, repeated across two sessions (spread
+under 5%). Triton is `flash_attn_tuned`; its hand-picked default is the same at
+D=64 and 1.2-1.3x slower at D=128.
+
+| shape | v5 | Triton tuned | SDPA (mem-efficient) | v5 vs SDPA |
+|---|--:|--:|--:|--:|
+| N=2048, D=64 | 0.22 ms | 0.23 ms | 0.42 ms | 1.9x |
+| N=4096, D=64 | 0.80 ms | 0.81 ms | 1.55 ms | 1.9x |
+| N=2048, D=128 | 0.43 ms | 0.44 ms | 0.99 ms | 2.3x |
+| N=4096, D=128 | 1.57 ms | 1.69 ms | 3.71 ms | 2.4x |
+
+v5 and Triton are within noise of each other at D=64; at D=128 v5 is 2-7% ahead.
+That's the expected result: both end at the same `HMMA.16816` loop with the same
+data movement, and v5 was built by reading Triton's TTGIR as a spec. Relative to
+v4, the kernel went from ~12x behind Triton to level with it.
+
 ## Requirements
 
-- An NVIDIA GPU. The `wmma` kernels need Tensor Cores (SM 7.0+); developed on Ada
-  (SM 8.9) and Blackwell (SM 12.0). The FP32 paths (naive, v1, v2) run anywhere.
+- An NVIDIA GPU. v3/v4 (`wmma`) need SM 7.0+; v5 (`mma.sync.m16n8k16`, `cp.async`)
+  needs SM 8.0+. Developed on Ada (SM 8.9) and Blackwell (SM 12.0). The FP32 paths
+  (naive, v1, v2) run anywhere.
 - CUDA Toolkit: 13.2 for the Blackwell build, 12.x for the Ada build.
 - References only: a CUDA `torch` build, plus `triton` (`triton-windows` on Windows)
   for the Triton port.
@@ -941,6 +972,8 @@ triton/
   test_bwd.py     gradcheck (fp64) + fp16 grads vs fp32 reference
   bwd_bench.py    backward timing + memory: naive vs tiled vs SDPA
   precision_exp.py  forward speed + error: FP16 vs BF16 vs FP8 (e4m3, e5m2)
+  check_backend.py  which SDPA backends this torch build has
+docs/autotune_sweep.csv            every autotune config x shape, with regs/spills/shmem
 docs/profile/
   flash.ncu-rep / qtile.ncu-rep / wmma.ncu-rep / wmma_v4.ncu-rep   Nsight Compute, v1-v4 (Ada)
   blackwell_v4.ncu-rep / blackwell_triton.ncu-rep                  v4 vs Triton, --set full (Blackwell)
@@ -960,11 +993,15 @@ measurable:
   (`[Z, H, N, D]`) with an optional causal mask and tile skip.
 - **`D` in {64, 128}, a multiple of 16** to match the wmma tile width. Other head
   dimensions are unsupported on the wmma paths.
-- **FP16 inputs on v3/v4**, FP32 accumulate. FP8 is Triton forward only, unscaled.
+- **FP16 inputs on v3-v5**, FP32 accumulate. FP8 is Triton forward only, unscaled.
+- **No split-KV / decode path.** Every kernel parallelizes over Q tiles, which
+  suits prefill-shaped inputs, not a single query row against a long cache.
+- **Not compared against real FlashAttention-2.** The Windows torch build has no
+  flash backend; that comparison needs Linux and flash-attn.
 - **Single GPU.** No multi-GPU or distributed.
 
-The goal was to take one kernel from a correct baseline to ~4x by profiling one
-bottleneck at a time, not to reimplement production FlashAttention-2.
+The goal was to take one kernel from a correct baseline to the hardware limit by
+profiling one bottleneck at a time, not to reimplement production FlashAttention-2.
 
 ## Hardware
 
