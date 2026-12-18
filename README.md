@@ -1,6 +1,6 @@
 # FlashAttention-lite
 
-CUDA FlashAttention forward pass. Four kernels, each one fixing the bottleneck
+CUDA FlashAttention forward pass. Five kernels, each one fixing the bottleneck
 the profiler found in the last:
 
 - **v1 (didactic):** FP32, 1 output row per block, 4 warps (128 threads). Basic online
@@ -15,6 +15,12 @@ the profiler found in the last:
   loaded once and reused 4x. Needs dynamic shared memory (opt-in via
   `cudaFuncSetAttribute`): at D=128, BR=64 wants 63 KB, above ptxas's 48 KB
   static ceiling. **4.11x over naive, 1.59x over v3** at N=4096, D=64.
+- **v5 (mma.sync, FA-2 structure):** multi-head `[B, H, N, D]` in one launch,
+  hand-written `mma.sync.m16n8k16` + `ldmatrix`, S/P/O kept in registers, row
+  reductions via `shfl.xor`, XOR-swizzled Q/K/V shared memory. Built from v4 one
+  measured step at a time. **4.8-7.2x kernel time over the padded wmma step** at
+  H=16, N=2048-4096 (ncu), with bank conflicts down from 311 M to 0.21 M
+  wavefronts. See [CUDA v5](#cuda-v5).
 
 The baseline these beat is `naive`: the textbook three passes, a score kernel that
 writes the full N×N score matrix to HBM, then a softmax kernel, then an output
@@ -33,8 +39,8 @@ This kernel implements that operator's forward pass, `softmax(Q*K^T / sqrt(d)) *
 the part that dominates memory traffic at long sequence length. That is the whole
 reason FlashAttention exists.
 
-> Scope, stated honestly: the CUDA side is the attention forward, single-head and
-> non-causal. The Triton port is multi-head, optionally causal, with a backward
+> Scope, stated honestly: the CUDA side is the attention forward, non-causal,
+> single-head up to v4 and multi-head from v5. The Triton port is multi-head, optionally causal, with a backward
 > pass. Add the feed-forward network and the norms, and it becomes a full GPT block.
 
 ## Online softmax
@@ -95,7 +101,7 @@ In the code: `attention.cuh:169-171` (m_new, alpha), `:197` (l update), `:204` (
 ## Tensor Cores and wmma
 
 v3 and v4 run the two matmuls (Q*K^T and P*V) on Tensor Cores through the `wmma`
-API (`#include <mma.h>`). A `wmma::fragment` is a small matrix tile spread across the
+API (v5 drops to raw `mma.sync` PTX, see the note at the end of this section) (`#include <mma.h>`). A `wmma::fragment` is a small matrix tile spread across the
 32 lanes of one warp; the warp issues a single `mma_sync` that multiplies two input
 fragments and accumulates into a third. Every fragment here is the `16x16x16` shape:
 a 16x16 output tile built from a 16-wide contraction.
@@ -117,6 +123,12 @@ Two details worth knowing. For Q*K^T the K fragment is loaded `col_major`, which
 transposes it for free, so no explicit K^T buffer is needed. And a `D=64` head is
 contracted as four 16-wide tiles (`D / 16`), looping `mma_sync` four times into the
 same accumulator. Code: `attention.cuh:399-409` (Q*K^T) and `:439-450` (P*V).
+
+v5 issues the same hardware instruction without the `wmma` wrapper:
+`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` and `ldmatrix` (`.trans` for
+V) as inline PTX (`attention.cuh:655-674`). The wrapper hides the fragment layout;
+writing it by hand exposes which lane holds which element, which is what lets v5
+keep S/P/O in registers and swizzle the shared-memory addresses.
 
 ## How it's measured
 
@@ -145,6 +157,7 @@ Max absolute difference against a double-precision CPU reference, at
 | flash v2      | FP32 | 2.14e-8 | same algo, different blocking |
 | flash v3 wmma | **FP16** | 3.78e-6 | FP16 precision (~4 ULPs) |
 | flash v4 wmma | **FP16** | 3.78e-6 | matches v3 bit-for-bit |
+| flash v5 mma.sync | **FP16** | ~5e-6 | checked on every head, incl. the `N=1000` tail tile |
 
 ## Benchmark (RTX 5070 Ti, Blackwell SM 12.0)
 
@@ -159,8 +172,9 @@ per-call average of 10 runs after 3 warmups. PyTorch is `torch 2.11.0+cu128`.
 
 At N=4096, D=64: v2 is 1.70x over naive, v3 2.44x, v4 4.24x over naive and
 1.73x over v3. At D=128 v4 reaches 5.26x over naive. v4 is still ~5.3x behind
-PyTorch FP16 SDPA (0.967 vs 0.181 ms), same gap shape as on Ada; the remaining
-wins are `cp.async` load/compute overlap, swizzled shmem, and split-K.
+PyTorch FP16 SDPA (0.967 vs 0.181 ms), same gap shape as on Ada. v5 (below) takes
+the register-resident S/P/O and swizzled-shmem steps; `cp.async` load/compute
+overlap and 16 B global loads are still open.
 Correctness holds on Blackwell (FP32 ~2e-8, FP16 wmma ~2e-6).
 
 ## Benchmark (RTX 4080 Laptop, Ada SM 8.9)
@@ -231,22 +245,30 @@ shmem-occupancy-limited (block limit from shmem = 2/SM); the next occupancy win
 is cutting per-block shmem via `cp.async` pipelining (overlap tile N+1's load
 with tile N's compute instead of double-buffering both).
 
+**v4 -> v5: data movement around the mma.** The Triton comparison below showed
+the Tensor Core instruction is identical; v4 loses on everything around it. v5
+adds heads to the grid, then pads away bank conflicts, then replaces wmma with
+hand-written `mma.sync` so S/P/O live in registers and the shmem tiles can be
+XOR-swizzled. Shared memory per block drops to `(64 + 2*BC) * D * 2 B`, so
+occupancy rises even at 128-165 registers per thread. Step-by-step numbers are in
+[CUDA v5](#cuda-v5).
+
 ## Remaining gap to PyTorch FP16
 
 At N=4096, D=64 v4 is 1.55 ms vs PyTorch's 0.28 ms on Ada, ~5.5x. Known wins
-from the FA-2 paper and code:
+from the FA-2 paper and code, and where each stands:
 
-- **`cp.async` K/V load.** Production kernels overlap the next tile's async copy
-  with the current tile's compute. Also frees one shmem buffer, which is the
-  current occupancy limiter. Not wired up.
-- **Swizzled shmem layout.** 16-byte-aligned FP16 `wmma` fragments want specific
-  strides to avoid bank conflicts; plain row-major leaves L1 throughput on the
-  floor.
+- **S/P/O in registers.** Done in v5. Removes the shmem round-trips and the
+  serial 16-lane softmax; instructions drop 40-53%.
+- **Swizzled shmem layout.** Done in v5 (XOR swizzle on Q/K/V, after a padding
+  step). Bank-conflict wavefronts fall from 311 M to 0.21 M at D=64.
+- **16 B global loads + `cp.async` K/V pipeline.** Not done. v5's K/V loads are
+  still scalar `LDG.E.U16`, and long scoreboard is now its largest stall.
+  Overlapping tile n+1's async copy with tile n's compute is the next step.
 - **Split-K / 8 warps per block.** At very large N, splitting the Q tile across
-  more warps and reducing after unlocks more parallelism.
+  more warps and reducing after unlocks more parallelism. Not done.
 
-Each is a known 1.5-2x win. All three are memory-access and scheduling
-optimizations: the online-softmax math and the tiling already match what production
+All of these are memory-access and scheduling optimizations: the online-softmax math and the tiling already match what production
 FlashAttention does, so the remaining gap is implementation, not the algorithm.
 
 ## Triton port
@@ -566,7 +588,7 @@ HMMA is 1.8% of v4's loop and 10% of Triton's.
 **S and O live in shared memory.** v4 writes the `Q*K^T` fragment to `sS`, has 16
 lanes read it back row by row for the softmax, writes `P` to `sP`, then each
 `P*V` step loads the O accumulator from `sO`, runs one mma, and stores it back
-(`attention.cuh:551`, `:590-594`). Triton never spills them: `qk`, `p` and `acc`
+(`attention.cuh:552`, `:590-594`). Triton never spills them: `qk`, `p` and `acc`
 stay in registers in the mma accumulator layout for the whole loop. That costs
 registers (152-174 against v4's 64) and saves the round-trip.
 
@@ -785,8 +807,9 @@ N=4096, D=128 row (1.9-2.1 GHz) is in cycles:
 
 ## Requirements
 
-- An NVIDIA GPU. The `wmma` kernels need Tensor Cores (SM 7.0+); developed on Ada
-  (SM 8.9) and Blackwell (SM 12.0). The FP32 paths (naive, v1, v2) run anywhere.
+- An NVIDIA GPU. The `wmma` kernels (v3, v4) need Tensor Cores (SM 7.0+); v5's
+  FP16 `mma.sync.m16n8k16` needs SM 8.0+. Developed on Ada (SM 8.9) and
+  Blackwell (SM 12.0). The FP32 paths (naive, v1, v2) run anywhere.
 - CUDA Toolkit: 13.2 for the Blackwell build, 12.x for the Ada build.
 - References only: a CUDA `torch` build, plus `triton` (`triton-windows` on Windows)
   for the Triton port.
@@ -842,13 +865,16 @@ measurable:
 - **Non-causal** on the CUDA side, and single head up to v4 (v5 takes
   `[B, H, N, D]`). The Triton port is multi-head
   (`[Z, H, N, D]`) with an optional causal mask and tile skip.
-- **`D` in {64, 128}, a multiple of 16** to match the wmma tile width. Other head
-  dimensions are unsupported on the wmma paths.
-- **FP16 inputs on v3/v4**, FP32 accumulate. FP8 is Triton forward only, unscaled.
+- **`D` in {64, 128}, a multiple of 16** to match the Tensor Core tile width.
+  Other head dimensions are unsupported on v3-v5. v5's K/V tile `BC` is one of
+  16 / 32 / 64.
+- **v5 global loads are still scalar and synchronous.** No 16 B loads, no
+  `cp.async` pipeline yet.
+- **FP16 inputs on v3-v5**, FP32 accumulate. FP8 is Triton forward only, unscaled.
 - **Single GPU.** No multi-GPU or distributed.
 
-The goal was to take one kernel from a correct baseline to ~4x by profiling one
-bottleneck at a time, not to reimplement production FlashAttention-2.
+The goal was to take one kernel from a correct baseline, step by step, toward
+production speed by profiling one bottleneck at a time, not to reimplement production FlashAttention-2.
 
 ## Hardware
 
